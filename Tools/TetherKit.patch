@@ -1,0 +1,162 @@
+--- a/src/rndis/state_machine.cc
++++ b/src/rndis/state_machine.cc
+@@ -512,6 +512,14 @@
+     for (int i = 0; i < 8; ++i) {
+       const auto pumped = PumpOnce(std::nullopt, ignored);
+       if (!pumped) {
++        // A stale notification can outlive the response on Android RNDIS.
++        // Only stop this unsolicited drain on an EP0 STALL. Requests,
++        // keepalive and disconnect errors still follow their normal paths.
++        constexpr int kUsbPipe = -9;  // LIBUSB_ERROR_PIPE
++        if (pumped.error().Domain() == ErrorDomain::kLibUsb &&
++            pumped.error().Code() == kUsbPipe) {
++          break;
++        }
+         return std::unexpected(
+             Error{pumped.error()}.WithContext(Tr(Msg::kRndisDrainControlFailed)));
+       }
+--- a/src/app/main.cc
++++ b/src/app/main.cc
+@@ -4,6 +4,11 @@
+ // 处理信号。所有实质逻辑都在库里，这样才能被单元测试覆盖。
+ #include <signal.h>  // NOLINT(modernize-deprecated-headers) —— sigaction 只在此头文件里
+ #include <unistd.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <spawn.h>
++#include <sys/wait.h>
+ 
+ #include <atomic>
+ #include <charconv>
+@@ -40,6 +45,64 @@
+ /// 真正的停机由主线程在看到它之后执行。
+ std::atomic<bool> g_stop_requested{false};
+ 
++// macOS can discard temporary IPConfiguration services on Wi-Fi changes.
++// Restore DHCP only on the active system side of our own RNDIS pair.
++bool HasLease(const std::string& name) {
++  ifaddrs* list = nullptr;
++  if (getifaddrs(&list) != 0) return true;  // retry the inspection later
++  bool leased = false;
++  for (auto* p = list; p != nullptr; p = p->ifa_next) {
++    if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || name != p->ifa_name ||
++        (p->ifa_flags & IFF_UP) == 0) continue;
++    const auto* address = reinterpret_cast<const sockaddr_in*>(p->ifa_addr);
++    const auto ip = ntohl(address->sin_addr.s_addr);
++    leased = ip != 0 && (ip >> 16) != 0xa9fe;
++    if (leased) break;
++  }
++  freeifaddrs(list);
++  return leased;
++}
++
++void MaintainDhcp(tetherkit::core::Runtime& runtime) {
++  using namespace std::chrono_literals;
++  auto retry = std::chrono::steady_clock::now();
++  while (!g_stop_requested.load(std::memory_order_acquire)) {
++    const auto snap = runtime.Snapshot();
++    const auto now = std::chrono::steady_clock::now();
++    if (snap.run_state == tetherkit::core::RunState::kRunning &&
++        snap.system_interface == "feth0") {
++      if (HasLease(snap.system_interface)) {
++        retry = now;
++      } else if (now >= retry) {
++        retry = now + 8s;
++        char path[] = "/usr/sbin/ipconfig";
++        // Use a dynamic service, which configd retains on Wi-Fi changes.
++        char op[] = "setService";
++        char fallback[] = "set";
++        char iface[] = "feth0";
++        char mode[] = "DHCP";
++        char* args[] = {path, op, iface, mode, nullptr};
++        char* env[] = {nullptr};
++        pid_t child = 0;
++        TETHERKIT_INFO("OPPO DHCP: requesting IPv4 on feth0");
++        int status = 0;
++        if (posix_spawn(&child, path, nullptr, nullptr, args, env) != 0 ||
++            waitpid(child, &status, 0) != child || status != 0) {
++          TETHERKIT_INFO("OPPO DHCP: fallback to temporary service");
++          args[1] = fallback;
++          if (posix_spawn(&child, path, nullptr, nullptr, args, env) != 0 ||
++              waitpid(child, &status, 0) != child || status != 0) {
++            TETHERKIT_ERROR("OPPO DHCP: ipconfig failed");
++          }
++        }
++      }
++    }
++    for (int i = 0; i < 10 && !g_stop_requested.load(std::memory_order_acquire); ++i) {
++      std::this_thread::sleep_for(100ms);
++    }
++  }
++}
++
+ extern "C" void HandleSignal(int /*signal_number*/) {
+   g_stop_requested.store(true, std::memory_order_release);
+ }
+@@ -360,12 +423,14 @@
+ 
+   // 控制循环跑在 Runtime 自己的线程上（见 core/runtime.h 的线程模型说明），
+   // 主线程只需要在这里挂起等它结束。
++  std::thread dhcp([&runtime] { MaintainDhcp(**runtime); });
+   (*runtime)->WaitUntilStopped();
+ 
+   // 控制循环可能是因为内部致命错误退出的（而不是收到信号），
+   // 这时也要让守望线程结束。
+   g_stop_requested.store(true, std::memory_order_release);
+   signal_watcher.join();
++  dhcp.join();
+ 
+   (*runtime)->Stop();
+ 
+--- a/tests/mock_control_channel.h
++++ b/tests/mock_control_channel.h
+@@ -50,6 +50,11 @@
+ 
+   [[nodiscard]] Result<std::span<const std::byte>> ReceiveMessage() override {
+     ++receive_call_count_;
++    if (usb_error != 0) {
++      const auto code = usb_error;
++      usb_error = 0;
++      return std::unexpected(Error::FromLibUsb(code, "USB test"));
++    }
+     if (receive_failure_countdown_ > 0) {
+       --receive_failure_countdown_;
+       if (receive_failure_countdown_ == 0) {
+@@ -106,6 +111,7 @@
+   }
+ 
+   /// 让第 N 次 ReceiveMessage 失败。
++  int usb_error = 0;
+   void FailReceiveOnCall(std::uint32_t call_index) noexcept {
+     receive_failure_countdown_ = call_index;
+   }
+--- a/tests/test_rndis_state_machine.cc
++++ b/tests/test_rndis_state_machine.cc
+@@ -259,6 +259,26 @@
+   CHECK(observer.link_events[0]);
+ }
+ 
++TEST_CASE("OPPO stale notification tolerates PIPE but still reports disconnect") {
++  MockControlChannel channel;
++  channel.SetRequestHandler(MakeWellBehavedDevice(kDeviceMac));
++  RecordingObserver observer;
++  auto config = FastConfig();
++  config.keepalive_interval_millis = 60000;
++  StateMachine machine(channel, observer, config);
++  REQUIRE(machine.Start().has_value());
++  channel.EnqueueResponse(MakeIndicateStatus(StatusCode::kMediaDisconnect));
++  channel.usb_error = -9;
++  REQUIRE(machine.Poll().has_value());
++  REQUIRE(channel.usb_error == 0);
++  REQUIRE(machine.Poll().has_value());
++  REQUIRE(observer.link_events.size() == 2);
++  CHECK_FALSE(observer.link_events[1]);
++  channel.EnqueueResponse(MakeIndicateStatus(StatusCode::kMediaConnect));
++  channel.usb_error = -4;
++  CHECK_FALSE(machine.Poll().has_value());
++}
++
+ TEST_CASE("链路已 up 之后收到 MEDIA_DISCONNECT 才产生断开事件") {
+   // 这是 MEDIA_DISCONNECT 真正该触发事件的场景：存在 up → down 的边沿。
+   MockControlChannel channel;
