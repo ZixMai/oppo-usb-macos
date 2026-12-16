@@ -4,6 +4,8 @@
 
 A Russian-language menu bar app for USB tethering from OPPO phones. The ZIP includes the driver and libusb. It requires an Apple Silicon Mac running macOS 15 or later, administrator access, and a single RNDIS phone with USB vendor ID `22d9`. Development hardware was an OPPO Find X9 Pro running Android 17 and a Mac running macOS 15.8.3. This early public build has not been tested end to end on a second Mac.
 
+**Download only `OPPO-USB-macOS-arm64.zip`.** The app bundles TetherKit and libusb. You can skip DroidTether and all source archives.
+
 1. Unzip the app, move it to Applications, and launch it. This build is ad hoc signed and not notarized. If macOS cannot verify the developer, check the download source before following [Apple’s Open Anyway instructions](https://support.apple.com/en-us/102445).
 2. Connect an unlocked OPPO over a data cable and enable mobile data and USB tethering. USB debugging is unnecessary.
 3. Leave **Режим FlClash** off for regular tethering. Click **Подключить USB** (Connect USB) and approve the macOS prompt. The driver needs temporary administrator privileges to create the network interface.
